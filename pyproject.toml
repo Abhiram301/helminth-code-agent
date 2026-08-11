@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "helminth"
+version = "0.2.0"
+description = "A multi-provider terminal coding agent"
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.31",
+    "rich>=13.7",
+    "questionary>=2.1",
+]
+
+[project.scripts]
+helminth = "helminth.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["helminth*"]
