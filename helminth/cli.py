@@ -62,7 +62,7 @@ from .workflows import (
 KNOWN_COMMANDS = [
     "/model", "/project", "/project new", "/dir", "/clear",
     "/help", "/permissions", "/save", "/models refresh", "/exit",
-    "/cost", "/compact", "/max", "/medium", "/custom",
+    "/cost", "/context", "/effort",
     "/resume", "/rewind", "/status", "/doctor", "/theme",
     "/providers", "/workflow list", "/workflow new", "/workflow edit", "/workflow delete"
 ]
@@ -309,10 +309,8 @@ def print_help():
         ("/clear", "Clear conversation history"),
         ("/permissions", "Toggle auto-approve vs ask for tool execution"),
         ("/cost", "Show total tokens + estimated $ spent this session"),
-        ("/compact", "Remove oldest ~50% of messages to save context"),
-        ("/medium", "Remove oldest ~75% of messages (keep recent quarter)"),
-        ("/max", "Aggressive: keep only the last 2 messages"),
-        ("/custom <N>", "Keep only the last N messages"),
+        ("/context", "Manage how much conversation history is kept"),
+        ("/effort", "Configure model routing bias and complexity"),
         ("/resume", "List saved sessions for this project and pick one to resume"),
         ("/rewind", "Undo the last file write/shell command"),
         ("/status", "Show a panel summarizing session status"),
@@ -346,6 +344,39 @@ def _status_line(model: str, usage: dict, elapsed: float, permission_mode: str) 
         style=META,
     )
 
+
+def _resolve_tier_model(provider: str, api_key: str, custom_url: str, target_tier: str, default_model: str) -> tuple[str, bool]:
+    from .config import _load_model_options
+    models, _ = _load_model_options(provider, api_key, custom_url)
+    if not models:
+        return default_model, False
+        
+    low_keywords = ["mini", "flash", "haiku", "8b", "micro", "tiny", "lite"]
+    high_keywords = ["pro", "opus", "sonnet", "large", "max", "70b", "120b", "405b", "gpt-4", "gpt-5", "o1", "o3"]
+    
+    candidates = []
+    keywords = low_keywords if target_tier == "low" else high_keywords
+    
+    for m in models:
+        if m.get("tool_use") is False or m.get("standard_chat") is False:
+            continue
+            
+        mid = m["id"].lower()
+        if any(kw in mid for kw in keywords):
+            candidates.append(m)
+            
+    if candidates:
+        if provider == "openrouter":
+            # sorted by price ascending.
+            return candidates[0]["id"] if target_tier == "low" else candidates[-1]["id"], True
+        elif provider == "openai":
+            cands_clean = [c for c in candidates if "realtime" not in c["id"].lower()]
+            if not cands_clean: cands_clean = candidates
+            return cands_clean[0]["id"] if target_tier == "low" else cands_clean[-1]["id"], True
+        else:
+            return candidates[0]["id"] if target_tier == "low" else candidates[-1]["id"], True
+            
+    return default_model, False
 
 def run_turn(
     provider: str,
@@ -470,6 +501,11 @@ def run_turn(
                             continue
                         
                     console.print(_structured_error_panel(last_error_event, active_model))
+                    if active_model != backup_model:
+                        console.print(Text(f"falling back to {backup_model}", style=WARN))
+                        active_model = backup_model
+                        saw_error = False
+                        continue
                     return active_model, usage_total, saw_tool_calls
 
                 console.print(_empty_response_panel(active_model))
@@ -591,7 +627,7 @@ def _do_compact(
     *,
     keep_frac: float | None = None,
     keep_last: int | None = None,
-) -> tuple[list, int] | None:
+) -> tuple[list, int] | str:
     """Remove old messages to slim the context window.
 
     Args:
@@ -609,7 +645,7 @@ def _do_compact(
     total = len(non_sys)
 
     if total <= 2:           # nothing meaningful to remove
-        return None
+        return f"Conversation is already small ({total} messages, need at least 4 to trim). No changes made."
 
     if keep_last is not None:
         # Round down to an even number (preserve user/assistant pairs)
@@ -619,10 +655,11 @@ def _do_compact(
         if keep_n % 2 != 0:
             keep_n -= 1
     else:
-        return None
+        return "Invalid compaction arguments."
 
     if keep_n >= total:
-        return None          # nothing to remove
+        needed = keep_n + 2
+        return f"Conversation is already small ({total} messages, need at least {needed} to trim at this ratio). No changes made."
 
     removed = total - keep_n
     new_messages = [messages[0]] + non_sys[removed:]
@@ -630,6 +667,7 @@ def _do_compact(
 
 
 def main():
+    global PROVIDERS
     parser = argparse.ArgumentParser(
         prog="helminth",
         description="helminth -- a multi-provider terminal coding agent",
@@ -736,8 +774,8 @@ def main():
             from .config import pick_provider, set_project
             new_provider = pick_provider(provider)
             
-            # resolve or prompt for key if provider changed
-            if new_provider != provider:
+            # resolve or prompt for key if provider changed or if we don't have a key
+            if new_provider != provider or not api_key:
                 api_key = resolve_api_key(new_provider)
                 if not api_key:
                     _, api_key = configure_provider(new_provider)
@@ -781,7 +819,7 @@ def main():
 
         if raw == "/providers":
             from rich.table import Table
-            from .config import load_credentials, PROVIDERS
+            from .config import load_credentials
             from .providers import _request_json
             
             p_table = Table(title=Text("configured providers", style=ACCENT), border_style="panel.border", expand=True)
@@ -916,10 +954,136 @@ def main():
             print_cost(session_usage, provider)
             continue
 
+        if raw == "/context" or raw.startswith("/context "):
+            from .ui import ask_slider
+            from rich.prompt import IntPrompt
+            
+            parts = raw.split(maxsplit=1)
+            arg = parts[1].strip().lower() if len(parts) > 1 else None
+            
+            res = None
+            pct = None
+            
+            if arg:
+                if arg.startswith("custom "):
+                    try:
+                        pct = int(arg.split(maxsplit=1)[1].strip())
+                        res = "custom"
+                    except (IndexError, ValueError):
+                        console.print(Text("Usage: /context custom <percentage>", style=WARN))
+                        continue
+                elif arg in ["low", "medium", "high", "custom"]:
+                    res = arg
+                else:
+                    console.print(Text(f"Unknown context tier: {arg}", style=WARN))
+                    continue
+            
+            if not res:
+                res = ask_slider(
+                    title="Context",
+                    options=["low", "medium", "high", "custom"],
+                    descriptions=[
+                        "Keep last ~10-15% of messages",
+                        "Keep ~50% of messages (like /compact)",
+                        "Keep ~75-90% of messages",
+                        "Custom numeric percentage of messages to keep"
+                    ],
+                    default_index=1
+                )
+            
+            if not res:
+                console.print(Text("Cancelled.", style=META))
+                continue
+                
+            frac = 0.5
+            if res == "low":
+                frac = 0.15
+            elif res == "medium":
+                frac = 0.5
+            elif res == "high":
+                frac = 0.85
+            elif res == "custom":
+                if pct is None:
+                    try:
+                        pct = IntPrompt.ask("Percentage of messages to keep (1-100)")
+                    except (KeyboardInterrupt, EOFError):
+                        console.print(Text("Cancelled.", style=META))
+                        continue
+                frac = max(1, min(100, pct)) / 100.0
+
+            _compact_result = _do_compact(messages, keep_frac=frac)
+            if isinstance(_compact_result, str):
+                console.print(Text(_compact_result, style=WARN))
+            else:
+                messages, _removed = _compact_result
+                _after = len(messages) - 1
+                console.print(Text(f"[context] removed {_removed} messages · {_after} remain", style=SUCCESS))
+            continue
+            
+        if raw == "/effort" or raw.startswith("/effort "):
+            from .ui import ask_slider
+            from rich.prompt import IntPrompt
+            from .config import set_project
+            
+            parts = raw.split(maxsplit=1)
+            arg = parts[1].strip().lower() if len(parts) > 1 else None
+            
+            res = None
+            val = None
+            
+            if arg:
+                if arg.startswith("custom "):
+                    try:
+                        val = int(arg.split(maxsplit=1)[1].strip())
+                        res = "custom"
+                    except (IndexError, ValueError):
+                        console.print(Text("Usage: /effort custom <threshold>", style=WARN))
+                        continue
+                elif arg in ["low", "medium", "high", "custom"]:
+                    res = arg
+                else:
+                    console.print(Text(f"Unknown effort tier: {arg}", style=WARN))
+                    continue
+            
+            curr = project_cfg.get("effort_tier", "medium")
+            idx_map = {"low": 0, "medium": 1, "high": 2, "custom": 3}
+            
+            if not res:
+                res = ask_slider(
+                    title="Effort",
+                    options=["low", "medium", "high", "custom"],
+                    descriptions=[
+                        "Force cheapest/fastest tier regardless of task complexity",
+                        "Default behavior (routing decides normally)",
+                        "Bias toward strongest models even for simple tasks",
+                        "Custom numeric override of complexity threshold"
+                    ],
+                    default_index=idx_map.get(curr, 1)
+                )
+            
+            if not res:
+                console.print(Text("Cancelled.", style=META))
+                continue
+                
+            project_cfg["effort_tier"] = res
+            if res == "custom":
+                if val is None:
+                    try:
+                        val = IntPrompt.ask("Complexity threshold override")
+                    except (KeyboardInterrupt, EOFError):
+                        console.print(Text("Cancelled.", style=META))
+                        continue
+                project_cfg["effort_threshold"] = val
+                
+            set_project(project_name, project_cfg)
+            console.print(Text(f"Effort set to {res}. (This bias will apply to future routing decisions)", style=SUCCESS))
+            continue
+
         if raw == "/compact":
+            console.print(Text("Note: /compact is deprecated. Use /context instead.", style=WARN))
             _compact_result = _do_compact(messages, keep_frac=0.5)
-            if _compact_result is None:
-                console.print(Text("Conversation is already small.", style=WARN))
+            if isinstance(_compact_result, str):
+                console.print(Text(_compact_result, style=WARN))
             else:
                 messages, _removed = _compact_result
                 _after = len(messages) - 1  # exclude system
@@ -930,9 +1094,10 @@ def main():
             continue
 
         if raw == "/medium":
+            console.print(Text("Note: /medium is deprecated. Use /context instead.", style=WARN))
             _compact_result = _do_compact(messages, keep_frac=0.25)
-            if _compact_result is None:
-                console.print(Text("Conversation is already small.", style=WARN))
+            if isinstance(_compact_result, str):
+                console.print(Text(_compact_result, style=WARN))
             else:
                 messages, _removed = _compact_result
                 _after = len(messages) - 1
@@ -943,9 +1108,10 @@ def main():
             continue
 
         if raw == "/max":
+            console.print(Text("Note: /max is deprecated. Use /context instead.", style=WARN))
             _compact_result = _do_compact(messages, keep_last=2)
-            if _compact_result is None:
-                console.print(Text("Conversation is already small.", style=WARN))
+            if isinstance(_compact_result, str):
+                console.print(Text(_compact_result, style=WARN))
             else:
                 messages, _removed = _compact_result
                 _after = len(messages) - 1
@@ -956,6 +1122,7 @@ def main():
             continue
 
         if raw.startswith("/custom "):
+            console.print(Text("Note: /custom <N> is deprecated. Use /context instead.", style=WARN))
             _custom_arg = raw[len("/custom "):].strip()
             try:
                 _keep_n = int(_custom_arg)
@@ -965,8 +1132,8 @@ def main():
                 console.print(Text(f"Usage: /custom <N>  (N must be a positive integer)", style=WARN))
                 continue
             _compact_result = _do_compact(messages, keep_last=_keep_n)
-            if _compact_result is None:
-                console.print(Text("Conversation is already small.", style=WARN))
+            if isinstance(_compact_result, str):
+                console.print(Text(_compact_result, style=WARN))
             else:
                 messages, _removed = _compact_result
                 _after = len(messages) - 1
@@ -1207,13 +1374,45 @@ def main():
                 model = PROVIDERS[provider]["default_model"]
 
         try:
-            # Check workflow model override
             run_model = model
+            
+            # --- Effort-based Complexity Routing ---
+            effort_tier = project_cfg.get("effort_tier", "medium")
+            effort_thresh = project_cfg.get("effort_threshold", 500)
+            
+            # v1 Heuristic: length of user input + conversation depth.
+            # (Note: This is a rough heuristic and likely needs revisiting. Long pastes like stack traces 
+            #  might incorrectly inflate the score. Future versions should analyze token semantics.)
+            turn_count = len(messages)
+            complexity_score = len(raw) + (turn_count * 50)
+            
+            target_tier = "medium"
+            if effort_tier == "low":
+                target_tier = "low"
+            elif effort_tier == "high":
+                target_tier = "high"
+            elif effort_tier == "custom":
+                target_tier = "high" if complexity_score > effort_thresh else "low"
+            else: # medium (default)
+                target_tier = "high" if complexity_score > 800 else ("low" if complexity_score < 100 else "medium")
+                
+            if target_tier != "medium":
+                resolved_model, success = _resolve_tier_model(provider, api_key, custom_url, target_tier, run_model)
+                if success:
+                    run_model = resolved_model
+                    console.print(Text(f"[routing] complexity={complexity_score} -> bumped to {target_tier} tier ({run_model}) [v1 heuristic]", style=META))
+                else:
+                    console.print(Text(f"⚠ Effort tier '{target_tier}' not supported for this provider (could not dynamically resolve a suitable model).", style=WARN))
+                    
+            # Check workflow model override (takes precedence)
             if wf_to_run and wf_to_run.get("model_tier"):
                 tier = wf_to_run["model_tier"]
-                # simplistic tier mapping logic (if exact id, use it, else low/medium/high)
                 if tier in ["low", "medium", "high"]:
-                    run_model = PROVIDERS[provider].get("default_model", model) # For now, just use default as fallback if tier matching not fully fleshed out
+                    resolved_model, success = _resolve_tier_model(provider, api_key, custom_url, tier, run_model)
+                    if success:
+                        run_model = resolved_model
+                    else:
+                        run_model = PROVIDERS[provider].get("default_model", model)
                 else:
                     run_model = tier
                     

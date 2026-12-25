@@ -15,8 +15,13 @@ def _ensure_global_workflows_dir() -> Path:
 
 def _ensure_project_workflows_dir(workdir: Path) -> Path:
     d = workdir / ".helminth" / "workflows"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    except OSError:
+        from rich import print as rprint
+        rprint("[yellow]⚠ Cannot create workflow directory in the current folder — falling back to global workflows.[/yellow]")
+        return _ensure_global_workflows_dir()
 
 
 def _parse_workflow_file(path: Path, source: str) -> Optional[dict]:

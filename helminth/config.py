@@ -345,12 +345,12 @@ def ensure_provider_configured(provider_hint: str) -> tuple[str, str] | None:
     return configure_provider(provider_hint)
 
 
-def _fallback_models(provider: str) -> list[str]:
+def _fallback_models(provider: str) -> list[dict]:
     models = DEFAULT_MODEL_FALLBACKS.get(provider, [])
-    if models:
-        return list(models)
-    default_model = PROVIDERS.get(provider, {}).get("default_model", "")
-    return [default_model] if default_model else []
+    if not models:
+        default_model = PROVIDERS.get(provider, {}).get("default_model", "")
+        models = [default_model] if default_model else []
+    return [{"id": m, "label": m, "provider": provider} for m in models]
 
 
 def _picker_display_label(entry: dict) -> str:

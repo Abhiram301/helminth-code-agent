@@ -300,7 +300,9 @@ def fetch_gemini_models(api_key: str) -> list[dict]:
         if not model_id:
             continue
         display_name = item.get("displayName") or model_id
-        models.append(_make_model_entry("gemini", model_id, display_name=display_name, order=index))
+        entry = _make_model_entry("gemini", model_id, display_name=display_name, order=index)
+        entry["standard_chat"] = "deep-research" not in model_id.lower()
+        models.append(entry)
     return models
 
 
@@ -318,7 +320,13 @@ def fetch_openrouter_models(api_key: str) -> list[dict]:
         prompt = _float_or_none(pricing.get("prompt"))
         completion = _float_or_none(pricing.get("completion"))
         free = prompt == 0 and completion == 0 and prompt is not None and completion is not None
-        models.append(_make_model_entry("openrouter", model_id, free=free, pricing=pricing, order=index))
+        
+        supported_parameters = item.get("supported_parameters", [])
+        tool_use = "tools" in supported_parameters if isinstance(supported_parameters, list) else True
+        
+        entry = _make_model_entry("openrouter", model_id, free=free, pricing=pricing, order=index)
+        entry["tool_use"] = tool_use
+        models.append(entry)
     return _sort_openrouter_models(models)
 
 

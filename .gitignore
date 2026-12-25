@@ -8,3 +8,6 @@ __pycache__/
 *.env
 .env.*
 *.local
+.pytest_cache/
+openrouter_models.json
+or_models.json

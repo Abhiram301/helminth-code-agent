@@ -81,6 +81,8 @@ Filename: "{cmd}"; Parameters: "/k ""{app}\{#AppExeName}"""; Description: "{cm:L
 [UninstallDelete]
 ; Remove any .pyc / cache files left behind inside {app}
 Type: filesandordirs; Name: "{app}\__pycache__"
+; Recursively remove the entire {app} directory to prevent leftover files from blocking reinstall
+Type: filesandordirs; Name: "{app}"
 
 [Code]
 // ─── NeedsAddPath ──────────────────────────────────────────────────────────
@@ -124,36 +126,26 @@ begin
     RegWriteStringValue(HKCU, 'Environment', 'Path', NewPath);
 end;
 
-// ─── Custom uninstall page — "Remove saved data?" ───────────────────────────
+// ─── Uninstall Prompt ────────────────────────────────────────────────────────
 var
-  RemoveDataPage: TInputOptionWizardPage;
+  RemoveData: Boolean;
 
-procedure InitializeWizard();
+function InitializeUninstall(): Boolean;
 begin
-  // Only shown during uninstall (IsUninstaller check isn't available in
-  // InitializeWizard; we create the page unconditionally and hide it in
-  // ShouldSkipPage when not uninstalling).
-  RemoveDataPage := CreateInputOptionPage(
-    wpReady,
-    'Remove saved data',
-    'Do you want to remove Helminth configuration, credentials, and project history?',
-    'If checked, the folder  %USERPROFILE%\.helminth  (API keys, project profiles, ' +
-    'session history, and custom workflows) will be permanently deleted.' + #13#10 +
-    'Leave this unchecked if you plan to reinstall — your settings will be preserved.',
-    False,  // exclusive (radio buttons) — False = checkboxes
-    False   // sequence
-  );
-  RemoveDataPage.Add('Delete all saved data (API keys, projects, history, workflows)');
-  // Default: unchecked — safe for reinstall
-  RemoveDataPage.Values[0] := False;
-end;
-
-function ShouldSkipPage(PageID: Integer): Boolean;
-begin
-  Result := False;
-  // Show the data-removal page only during uninstall
-  if (PageID = RemoveDataPage.ID) and not IsUninstaller() then
-    Result := True;
+  Result := True;
+  // Prompt the user whether they want to remove saved data.
+  // SuppressibleMsgBox safely defaults to 'idNo' if uninstall is run silently.
+  if SuppressibleMsgBox('Do you want to remove Helminth configuration, credentials, and project history?' + #13#10#13#10 +
+                        'If you choose Yes, the folder %USERPROFILE%\.helminth (API keys, project profiles, session history, and custom workflows) will be permanently deleted.' + #13#10 +
+                        'Choose No if you plan to reinstall — your settings will be preserved.', 
+                        mbConfirmation, MB_YESNO or MB_DEFBUTTON2, idNo) = idYes then
+  begin
+    RemoveData := True;
+  end
+  else
+  begin
+    RemoveData := False;
+  end;
 end;
 
 // ─── CurUninstallStepChanged ─────────────────────────────────────────────────
@@ -166,10 +158,9 @@ begin
     // Remove {app} from user PATH
     RemoveFromPath(ExpandConstant('{app}'));
 
-    // If user checked "Delete all saved data", remove ~/.helminth/
-    if RemoveDataPage.Values[0] then
+    // If user chose to delete all saved data, remove ~/.helminth/
+    if RemoveData then
     begin
-      DataDir := ExpandConstant('{userdocs}');
       // %USERPROFILE%\.helminth is the actual location used by the app
       DataDir := GetEnv('USERPROFILE') + '\.helminth';
       if DirExists(DataDir) then

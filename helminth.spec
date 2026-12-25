@@ -23,6 +23,7 @@ a = Analysis(
         ('helminth/bundled_workflows/*.md', 'helminth/bundled_workflows'),
     ],
     hiddenimports=[
+        'helminth.ui',
         # questionary + prompt_toolkit internals that PyInstaller misses
         'questionary',
         'questionary.prompts',
