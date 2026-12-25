@@ -13,12 +13,61 @@ Each yielded dict is one of:
 """
 
 import json
+import re
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
+from urllib.parse import urlparse
 
 import requests
+
+_SECRET_PATTERNS = [
+    re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]{8,}", re.IGNORECASE),
+    re.compile(r"\b(sk-(?:or-|ant-|proj-)?)[A-Za-z0-9._\-]{8,}\b"),
+    re.compile(r"\b(AIza)[0-9A-Za-z_\-]{20,}\b"),
+    re.compile(r"\b(ghp_|github_pat_)[0-9A-Za-z_]{16,}\b"),
+]
+
+
+def redact_secrets(text: str) -> str:
+    """Redact API key / bearer token patterns from log and error text."""
+    if not text:
+        return text
+    redacted = text
+    for pat in _SECRET_PATTERNS:
+        redacted = pat.sub(r"\1[REDACTED]", redacted)
+    return redacted
+
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+BLOCKED_METADATA_HOSTS = {"169.254.169.254", "metadata.google.internal", "metadata.goog"}
+
+
+def validate_custom_url(url: str) -> str:
+    """Validate a user-supplied custom endpoint URL.
+
+    Requires https:// for remote hosts; allows http:// only for loopback addresses
+    (e.g., local Ollama/vLLM servers). Blocks embedded credentials and cloud metadata hosts.
+    """
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise ValueError("Custom endpoint URL cannot be empty.")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("https", "http"):
+        raise ValueError(f"Unsupported URL scheme '{parsed.scheme}'. Use https://.")
+    if not parsed.hostname:
+        raise ValueError("Custom endpoint URL must include a hostname.")
+    if parsed.username or parsed.password:
+        raise ValueError("Custom endpoint URL must not contain embedded credentials.")
+    host = parsed.hostname.lower()
+    if host in BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"Refusing cloud metadata endpoint host '{host}'.")
+    if parsed.scheme == "http" and host not in LOOPBACK_HOSTS:
+        raise ValueError(
+            "Plain HTTP custom endpoints are only allowed for localhost/127.0.0.1/::1. "
+            "Use https:// for remote endpoints to protect your API key."
+        )
+    return cleaned
 
 # Models that require Nemotron force_nonempty_content workaround
 NEMOTRON_MODELS = ("nvidia/nemotron",)
@@ -69,19 +118,25 @@ def _accumulate_tool_calls(tool_call_chunks: dict, delta_tcs: list):
 def _append_debug_log(provider: str, model: str, raw_body: str, structured_prefix: str = ""):
     DEBUG_LOG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     timestamp = datetime.now(timezone.utc).isoformat()
+    safe_body = redact_secrets(raw_body)
     with DEBUG_LOG.open("a", encoding="utf-8") as handle:
         if structured_prefix:
-            handle.write(f"[{timestamp}] {structured_prefix} — {provider}/{model}\n")
+            handle.write(f"[{timestamp}] {redact_secrets(structured_prefix)} — {provider}/{model}\n")
         else:
             handle.write(f"[{timestamp}] provider={provider} model={model}\n")
-        handle.write(raw_body)
-        if not raw_body.endswith("\n"):
+        handle.write(safe_body)
+        if not safe_body.endswith("\n"):
             handle.write("\n")
         handle.write("\n")
+    try:
+        from .config import restrict_file_permissions
+        restrict_file_permissions(DEBUG_LOG)
+    except Exception:
+        pass
 
 def _handle_http_error(e: requests.HTTPError, provider: str, model: str) -> dict:
     response = getattr(e, "response", None)
-    raw_text = response.text if response is not None else str(e)
+    raw_text = redact_secrets(response.text if response is not None else str(e))
     
     err_event = {"type": "error", "message": raw_text, "raw_body": raw_text}
     structured_prefix = ""
@@ -103,7 +158,7 @@ def _handle_http_error(e: requests.HTTPError, provider: str, model: str) -> dict
                 err_event["provider_error_code"] = metadata.get("provider_error_code") or err.get("type") or err.get("code")
                 err_event["limit_source"] = metadata.get("limit_source")
                 err_event["retry_after_seconds"] = metadata.get("retry_after_seconds")
-                err_event["raw_message"] = metadata.get("raw") or err.get("message")
+                err_event["raw_message"] = redact_secrets(str(metadata.get("raw") or err.get("message") or ""))
                 err_event["remedy_hint"] = metadata.get("remedy_hint")
                 
                 if not err_event.get("retry_after_seconds") and "Retry-After" in response.headers:
@@ -233,18 +288,6 @@ def _sort_openrouter_models(models: list[dict]) -> list[dict]:
 
 
 def _request_json(url: str, headers: dict) -> dict:
-    masked_headers = dict(headers)
-    if "Authorization" in masked_headers:
-        val = masked_headers["Authorization"]
-        if val.startswith("Bearer "):
-            masked_headers["Authorization"] = f"Bearer sk-...{val[-4:]}"
-    elif "x-api-key" in masked_headers:
-        val = masked_headers["x-api-key"]
-        masked_headers["x-api-key"] = f"sk-...{val[-4:]}"
-    elif "x-goog-api-key" in masked_headers:
-        val = masked_headers["x-goog-api-key"]
-        masked_headers["x-goog-api-key"] = f"...{val[-4:]}"
-        
     resp = requests.get(url, headers=headers, timeout=60)
     resp.raise_for_status()
     data = resp.json()
@@ -360,7 +403,8 @@ def get_live_model_catalog(
             source_url = info.get("models_url", "https://generativelanguage.googleapis.com/v1beta/models")
             models = fetch_gemini_models(api_key)
         elif provider == "custom":
-            source_url = custom_url.rstrip("/") + "/models"
+            validated_base = validate_custom_url(custom_url)
+            source_url = validated_base.rstrip("/") + "/models"
             models = fetch_openai_compat_models(provider, api_key, source_url)
         else:
             # Fallback to OpenAI-compatible for all other registered providers (e.g. openai, xai, groq, mistral)
@@ -653,7 +697,14 @@ def stream_chat(
         return
 
     info = PROVIDERS.get(provider, {})
-    base_url = custom_url or info.get("url", "")
+    if provider == "custom":
+        try:
+            base_url = validate_custom_url(custom_url)
+        except ValueError as e:
+            yield {"type": "error", "message": f"Invalid custom endpoint URL: {e}"}
+            return
+    else:
+        base_url = info.get("url", "")
     if not base_url:
         yield {"type": "error", "message": f"No URL configured for provider '{provider}'."}
         return
@@ -662,7 +713,7 @@ def stream_chat(
     extra_body: dict = {}
 
     if provider == "openrouter":
-        extra_headers["HTTP-Referer"] = "https://github.com/helminth-cli"
+        extra_headers["HTTP-Referer"] = "https://github.com/Abhiram301/helminth-code-agent"
         extra_headers["X-Title"] = "helminth"
         if any(nm in model for nm in NEMOTRON_MODELS):
             extra_body["chat_template_kwargs"] = {

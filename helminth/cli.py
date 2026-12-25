@@ -4,11 +4,11 @@ helminth.cli -- main entry point with full Rich UI polish.
 
 import argparse
 import json
+import os
 import sys
 import time
 import difflib
 import threading
-import time
 from pathlib import Path
 
 from prompt_toolkit import PromptSession
@@ -25,6 +25,7 @@ if sys.platform == "win32":
 from rich.console import Group
 from rich.live import Live
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Prompt, Confirm
 from rich.spinner import Spinner
@@ -397,9 +398,11 @@ def run_turn(
     max_iters = workflow.get("max_iterations", 10) if workflow else 1000000
 
     active_tool_schemas = TOOL_SCHEMAS
+    allowed_tool_names: set[str] | None = None
     if workflow and workflow.get("tools") != "all":
-        allowed = workflow.get("tools", [])
-        active_tool_schemas = [t for t in TOOL_SCHEMAS if t["function"]["name"] in allowed]
+        allowed = workflow.get("tools")
+        allowed_tool_names = set(allowed) if isinstance(allowed, (list, tuple, set)) else set()
+        active_tool_schemas = [t for t in TOOL_SCHEMAS if t["function"]["name"] in allowed_tool_names]
 
     original_permission_mode = tools.permission_mode
     if workflow and workflow.get("permission_mode"):
@@ -551,7 +554,7 @@ def run_turn(
                 except json.JSONDecodeError:
                     args = {}
 
-                result = tools.dispatch(tc["name"], args)
+                result = tools.dispatch(tc["name"], args, allowed_tools=allowed_tool_names)
                 messages.append(
                     {
                         "role": "tool",
@@ -705,7 +708,7 @@ def main():
     _model_from_project = bool(_saved_model)
     workdir = Path(args.dir or project_cfg.get("dir", ".")).resolve()
     backup_model = project_cfg.get("backup_model", model)
-    custom_url = project_cfg.get("url", "")
+    custom_url = project_cfg.get("url", "") if provider == "custom" else ""
 
     # Load theme
     saved_theme = project_cfg.get("theme", "default")
@@ -724,9 +727,13 @@ def main():
     print_banner(project_name, workdir, provider, model)
 
     # Setup history
-    history_dir = Path.home() / ".helminth" / "history"
-    history_dir.mkdir(parents=True, exist_ok=True)
-    history_file = history_dir / f"{project_name}.txt"
+    from .config import CONFIG_DIR, restrict_file_permissions, safe_project_path
+    history_dir = CONFIG_DIR / "history"
+    history_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    restrict_file_permissions(history_dir, is_dir=True)
+    history_file = safe_project_path(history_dir, project_name, ".txt")
+    history_file.touch(exist_ok=True)
+    restrict_file_permissions(history_file)
     
     session = PromptSession(
         history=FileHistory(str(history_file)),
@@ -793,6 +800,9 @@ def main():
             if new_provider != provider or changed:
                 provider = new_provider
                 model = new_model
+                if provider != "custom":
+                    custom_url = ""
+                    project_cfg.pop("url", None)
                 project_cfg["provider"] = provider
                 set_project(project_name, project_cfg)
                 save_project_model(project_name, model)
@@ -868,7 +878,7 @@ def main():
                     _request_json(models_url, headers)
                     p_table.add_row(label, "[green]✓ OK", f"Valid key ({source})")
                 except Exception as e:
-                    p_table.add_row(label, "[red]✗ FAIL", f"Invalid key ({source}): {e}")
+                    p_table.add_row(label, "[red]✗ FAIL", f"Invalid key ({escape(source)}): {escape(str(e))}")
                     
             # Clear the checking message line
             console.print(" " * 40, end="\r")
@@ -941,7 +951,7 @@ def main():
                     _request_json("https://openrouter.ai/api/v1/models", {"Authorization": f"Bearer {or_key}"})
                     doc_table.add_row("OpenRouter API", "[green]✓ OK", "Valid key & connection")
                 except Exception as e:
-                    doc_table.add_row("OpenRouter API", "[red]✗ FAIL", f"{e}")
+                    doc_table.add_row("OpenRouter API", "[red]✗ FAIL", escape(str(e)))
             else:
                 doc_table.add_row("OpenRouter API", "[yellow]⚠ SKIP", "Not configured")
 
@@ -1144,11 +1154,11 @@ def main():
             continue
 
         if raw == "/resume":
-            from .config import CONFIG_DIR
+            from .config import CONFIG_DIR, safe_project_path
             import json, questionary
             from .config import get_questionary_style
             
-            session_dir = CONFIG_DIR / "sessions" / project_name
+            session_dir = safe_project_path(CONFIG_DIR / "sessions", project_name)
             if not session_dir.exists():
                 console.print(Text("No saved sessions for this project.", style=META))
                 continue
@@ -1200,8 +1210,8 @@ def main():
                 model = _saved or PROVIDERS[provider]["default_model"]
                 _model_from_project = bool(_saved)
                 workdir = Path(project_cfg.get("dir", str(workdir))).resolve()
-                custom_url = project_cfg.get("url", custom_url)
-                tools = Tools(workdir)
+                custom_url = project_cfg.get("url", "") if provider == "custom" else ""
+                tools = Tools(workdir, permission_mode=project_cfg.get("permission_mode", "ask"))
                 api_key = resolve_api_key(provider)
                 print_banner(project_name, workdir, provider, model)
             elif choice:
@@ -1214,8 +1224,8 @@ def main():
                     model = _saved or PROVIDERS[provider]["default_model"]
                     _model_from_project = bool(_saved)
                     workdir = Path(cfg.get("dir", str(workdir))).resolve()
-                    custom_url = cfg.get("url", custom_url)
-                    tools = Tools(workdir)
+                    custom_url = cfg.get("url", "") if provider == "custom" else ""
+                    tools = Tools(workdir, permission_mode=cfg.get("permission_mode", "ask"))
                     api_key = resolve_api_key(provider)
                     print_banner(project_name, workdir, provider, model)
                     console.print(Text(f"switched to project {choice}", style=SUCCESS))
@@ -1230,8 +1240,8 @@ def main():
             model = _saved or PROVIDERS[provider]["default_model"]
             _model_from_project = bool(_saved)
             workdir = Path(project_cfg.get("dir", str(workdir))).resolve()
-            custom_url = project_cfg.get("url", custom_url)
-            tools = Tools(workdir)
+            custom_url = project_cfg.get("url", "") if provider == "custom" else ""
+            tools = Tools(workdir, permission_mode=project_cfg.get("permission_mode", "ask"))
             api_key = resolve_api_key(provider)
             print_banner(project_name, workdir, provider, model)
             continue
@@ -1247,8 +1257,8 @@ def main():
                 model = _saved or PROVIDERS[provider]["default_model"]
                 _model_from_project = bool(_saved)
                 workdir = Path(cfg.get("dir", str(workdir))).resolve()
-                custom_url = cfg.get("url", custom_url)
-                tools = Tools(workdir)
+                custom_url = cfg.get("url", "") if provider == "custom" else ""
+                tools = Tools(workdir, permission_mode=cfg.get("permission_mode", "ask"))
                 api_key = resolve_api_key(provider)
                 print_banner(project_name, workdir, provider, model)
                 console.print(Text(f"switched to project {pname}", style=SUCCESS))
@@ -1264,7 +1274,7 @@ def main():
             new_dir = Path(raw[len("/dir "):].strip()).expanduser().resolve()
             if new_dir.exists():
                 workdir = new_dir
-                tools = Tools(workdir)
+                tools = Tools(workdir, permission_mode=project_cfg.get("permission_mode", "ask"))
                 console.print(Text(f"workdir -> {workdir}", style=SUCCESS))
                 print_banner(project_name, workdir, provider, model)
             else:
@@ -1294,14 +1304,17 @@ def main():
                     t.add_column("Description")
                     t.add_column("Source")
                     for k, v in wfs.items():
-                        t.add_row(k, v.get("description", ""), v.get("source", ""))
+                        t.add_row(escape(str(k)), escape(str(v.get("description", ""))), escape(str(v.get("source", ""))))
                     console.print(t)
             elif wcmd == "new":
                 name = Prompt.ask("Workflow name")
                 desc = Prompt.ask("Description")
                 is_global = Confirm.ask("Save globally? (No = project only)", default=False)
-                save_workflow(name, {"description": desc}, "Your task is to...", is_global, workdir)
-                console.print(Text(f"Workflow '{name}' created. Use /workflow edit {name} to modify.", style=SUCCESS))
+                try:
+                    save_workflow(name, {"description": desc}, "Your task is to...", is_global, workdir)
+                    console.print(Text(f"Workflow '{name}' created. Use /workflow edit {name} to modify.", style=SUCCESS))
+                except ValueError as e:
+                    console.print(Text(str(e), style=ERROR))
             elif wcmd == "edit":
                 if len(parts) < 3:
                     console.print(Text("Usage: /workflow edit <name>", style=WARN))
@@ -1310,8 +1323,11 @@ def main():
                     wf = get_workflow(name, workdir)
                     if wf:
                         import subprocess
-                        editor = os.environ.get("EDITOR", "notepad" if os.name == "nt" else "nano")
-                        subprocess.call([editor, str(wf["path"])])
+                        editor = os.environ.get("EDITOR", "notepad" if os.name == "nt" else "nano").strip()
+                        try:
+                            subprocess.call([editor, str(wf["path"])])
+                        except OSError as e:
+                            console.print(Text(f"Could not launch editor '{editor}': {e}", style=ERROR))
                     else:
                         console.print(Text(f"Workflow '{name}' not found.", style=ERROR))
             elif wcmd == "delete":
@@ -1319,10 +1335,13 @@ def main():
                     console.print(Text("Usage: /workflow delete <name>", style=WARN))
                 else:
                     name = parts[2].strip()
-                    if delete_workflow(name, workdir):
-                        console.print(Text(f"Workflow '{name}' deleted.", style=SUCCESS))
-                    else:
-                        console.print(Text(f"Workflow '{name}' not found.", style=ERROR))
+                    try:
+                        if delete_workflow(name, workdir):
+                            console.print(Text(f"Workflow '{name}' deleted.", style=SUCCESS))
+                        else:
+                            console.print(Text(f"Workflow '{name}' not found.", style=ERROR))
+                    except ValueError as e:
+                        console.print(Text(str(e), style=ERROR))
             continue
             
         # Handle unknown slash commands or workflow invocation
@@ -1441,12 +1460,14 @@ def main():
         session_usage[active_model]["completion"] += usage.get("completion", 0)
         
         # Save session
-        from .config import CONFIG_DIR
+        from .config import CONFIG_DIR, restrict_file_permissions, safe_project_path
         import json
-        session_dir = CONFIG_DIR / "sessions" / project_name
-        session_dir.mkdir(parents=True, exist_ok=True)
+        session_dir = safe_project_path(CONFIG_DIR / "sessions", project_name)
+        session_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        restrict_file_permissions(session_dir, is_dir=True)
         session_file = session_dir / f"{session_id}.json"
         session_file.write_text(json.dumps(messages, indent=2), encoding="utf-8")
+        restrict_file_permissions(session_file)
 
         model = active_model
 

@@ -7,9 +7,8 @@
 #define AppName     "Helminth"
 #define AppVersion  "0.2.0"
 #define AppPublisher "Helminth Project"
-#define AppURL      "https://github.com/abhir/helminth"
+#define AppURL      "https://github.com/Abhiram301/helminth-code-agent"
 #define AppExeName  "helminth.exe"
-#define AppDataDir  "{userdocs}\.helminth"
 
 [Setup]
 AppId={{A3F2B1C4-7E8D-4F9A-B2C3-D4E5F6A7B8C9}
@@ -71,8 +70,8 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{cmd}"; Parameters: "/k ""{app}\{#A
 
 [Registry]
 ; Add install dir to current user's PATH (no admin PATH to avoid UAC issues on per-user)
-; Append {app} to HKCU\Environment\Path
-Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NeedsAddPath('{app}'); Flags: preservestringtype uninsdeletevalue
+; Append {app} to HKCU\Environment\Path (do NOT set uninsdeletevalue — RemoveFromPath handles removal safely)
+Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NeedsAddPath('{app}'); Flags: preservestringtype
 
 [Run]
 ; "Launch Helminth now" checkbox on finish page
@@ -101,29 +100,42 @@ begin
 end;
 
 // ─── RemoveFromPath ─────────────────────────────────────────────────────────
-// Removes {app} from user PATH on uninstall.
+// Safely removes exact {app} entries (case-insensitive, ';'-delimited) from user PATH on uninstall.
 procedure RemoveFromPath(Dir: string);
 var
-  OldPath, NewPath: string;
+  OldPath, Remaining, Entry, NewPath, NormDir: string;
   P: Integer;
 begin
   if not RegQueryStringValue(HKCU, 'Environment', 'Path', OldPath) then Exit;
-  // Build new path without the Dir entry
-  NewPath := OldPath;
-  // Handle all four possible surroundings: ;dir;  ;dir$  ^dir;  ^dir$
-  P := Pos(';' + Dir, NewPath);
-  if P > 0 then
-    Delete(NewPath, P, Length(';' + Dir))
-  else
+  NormDir := RemoveBackslashUnlessRoot(Trim(Dir));
+  Remaining := OldPath;
+  NewPath := '';
+
+  while Remaining <> '' do
   begin
-    P := Pos(Dir + ';', NewPath);
+    P := Pos(';', Remaining);
     if P > 0 then
-      Delete(NewPath, P, Length(Dir + ';'))
-    else if Uppercase(NewPath) = Uppercase(Dir) then
-      NewPath := '';
+    begin
+      Entry := Copy(Remaining, 1, P - 1);
+      Delete(Remaining, 1, P);
+    end
+    else
+    begin
+      Entry := Remaining;
+      Remaining := '';
+    end;
+
+    if CompareText(RemoveBackslashUnlessRoot(Trim(Entry)), NormDir) <> 0 then
+    begin
+      if NewPath <> '' then
+        NewPath := NewPath + ';' + Entry
+      else
+        NewPath := Entry;
+    end;
   end;
+
   if NewPath <> OldPath then
-    RegWriteStringValue(HKCU, 'Environment', 'Path', NewPath);
+    RegWriteExpandStringValue(HKCU, 'Environment', 'Path', NewPath);
 end;
 
 // ─── Uninstall Prompt ────────────────────────────────────────────────────────

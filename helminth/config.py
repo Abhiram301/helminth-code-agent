@@ -8,6 +8,7 @@ Storage layout (~/.helminth/):
 
 import json
 import os
+import re
 from contextlib import suppress
 from pathlib import Path
 
@@ -27,6 +28,30 @@ from .providers import get_live_model_catalog, _is_cache_fresh, _load_model_cach
 CONFIG_DIR   = Path.home() / ".helminth"
 CRED_FILE    = CONFIG_DIR / "credentials.json"
 PROJ_FILE    = CONFIG_DIR / "projects.json"
+
+_SAFE_PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def validate_project_name(name: str) -> str:
+    cleaned = (name or "").strip()
+    if not _SAFE_PROJECT_NAME_RE.match(cleaned) or ".." in cleaned:
+        raise ValueError(
+            "Invalid project name. Use 1-64 characters: letters, digits, '.', '-', or '_' "
+            "(no path separators or '..')."
+        )
+    return cleaned
+
+
+def safe_project_path(base_dir: Path, project_name: str, suffix: str = "") -> Path:
+    """Resolve a path for project_name guaranteed to stay inside base_dir."""
+    resolved_base = base_dir.resolve()
+    safe_key = re.sub(r"[^A-Za-z0-9._-]", "_", (project_name or "default").strip()).replace("..", "_")
+    if not safe_key:
+        safe_key = "default"
+    target = (resolved_base / f"{safe_key}{suffix}").resolve()
+    if not target.is_relative_to(resolved_base):
+        raise ValueError("Project path escapes storage directory.")
+    return target
 
 def get_questionary_style() -> Style:
     from .theme import get_theme_color
@@ -195,6 +220,28 @@ DEFAULT_MODEL_FALLBACKS = {
 
 def _ensure_dir():
     CONFIG_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    restrict_file_permissions(CONFIG_DIR, is_dir=True)
+
+
+def restrict_file_permissions(path: Path, is_dir: bool = False) -> None:
+    """Restrict file or directory access to the current user (POSIX 0600/0700 + Windows ACL)."""
+    try:
+        if os.name == "nt":
+            import subprocess
+            username = os.environ.get("USERNAME", "").strip()
+            if not username:
+                return
+            perm = f"{username}:(OI)(CI)F" if is_dir else f"{username}:(R,W)"
+            subprocess.run(
+                ["icacls", str(path), "/inheritance:r", "/grant:r", perm],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        else:
+            path.chmod(0o700 if is_dir else 0o600)
+    except Exception:
+        pass
 
 
 # --- Credentials -------------------------------------------------------------
@@ -211,8 +258,8 @@ def load_credentials() -> dict:
 
 def save_credentials(creds: dict):
     _ensure_dir()
-    CRED_FILE.write_text(json.dumps(creds, indent=2))
-    CRED_FILE.chmod(0o600)
+    CRED_FILE.write_text(json.dumps(creds, indent=2), encoding="utf-8")
+    restrict_file_permissions(CRED_FILE)
 
 
 def resolve_api_key(provider: str) -> str:
@@ -416,8 +463,8 @@ def load_projects() -> dict:
 
 def save_projects(projects: dict):
     _ensure_dir()
-    PROJ_FILE.write_text(json.dumps(projects, indent=2))
-    PROJ_FILE.chmod(0o600)
+    PROJ_FILE.write_text(json.dumps(projects, indent=2), encoding="utf-8")
+    restrict_file_permissions(PROJ_FILE)
 
 
 def save_project_theme(name: str, theme: str):
@@ -600,11 +647,17 @@ def new_project_wizard() -> tuple[str, dict]:
         border_style="panel.border",
         padding=(0, 1),
     ))
-    name = questionary.text(
-        "Project name",
-        default="default",
-        style=get_questionary_style(),
-    ).ask() or "default"
+    while True:
+        raw_name = questionary.text(
+            "Project name",
+            default="default",
+            style=get_questionary_style(),
+        ).ask() or "default"
+        try:
+            name = validate_project_name(raw_name)
+            break
+        except ValueError as e:
+            console.print(Text(f"Invalid name: {e}", style=ERROR))
 
     console.print()
     console.print(Panel(
@@ -649,11 +702,21 @@ def new_project_wizard() -> tuple[str, dict]:
         default_model = ""
 
     if provider == "custom":
-        custom_url = questionary.text(
-            "Base URL for this custom endpoint",
-            default="",
-            style=get_questionary_style(),
-        ).ask() or ""
+        from .providers import validate_custom_url
+        while True:
+            raw_url = questionary.text(
+                "Base URL for this custom endpoint (https:// or http://localhost)",
+                default="",
+                style=get_questionary_style(),
+            ).ask() or ""
+            if not raw_url.strip():
+                custom_url = ""
+                break
+            try:
+                custom_url = validate_custom_url(raw_url)
+                break
+            except ValueError as e:
+                console.print(Text(f"Invalid URL: {e}", style=ERROR))
     else:
         custom_url = ""
 

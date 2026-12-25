@@ -11,6 +11,7 @@ Tool output rendered per type:
 import difflib
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 from rich.live import Live
@@ -21,6 +22,8 @@ from rich.text import Text
 
 from .theme import console, SUCCESS, ERROR, META
 
+
+SHELL_TIMEOUT_SECONDS = 120
 
 # OpenAI function-calling schema
 TOOL_SCHEMAS = [
@@ -152,10 +155,33 @@ class Tools:
         self.undo_stack = []
 
     def _resolve(self, rel_path: str) -> Path:
+        if not isinstance(rel_path, str) or "\x00" in rel_path:
+            raise ValueError("Invalid path -- refused.")
         p = (self.workdir / rel_path).resolve()
-        if not str(p).startswith(str(self.workdir.resolve())):
+        if not p.is_relative_to(self.workdir):
             raise ValueError("Path escapes working directory -- refused.")
         return p
+
+    def _safe_child_env(self) -> dict[str, str]:
+        """Return a copy of os.environ with LLM provider API keys removed."""
+        env = dict(os.environ)
+        try:
+            from .config import PROVIDERS
+            secret_keys = {info.get("env_key", "") for info in PROVIDERS.values() if info.get("env_key")}
+        except Exception:
+            secret_keys = set()
+        for key in list(env.keys()):
+            if key in secret_keys:
+                env.pop(key, None)
+        return env
+
+    def _should_confirm(self, action: str) -> bool:
+        if self.permission_mode == "auto-approve":
+            # Always confirm destructive file removal.
+            return action == "remove_file"
+        if self.permission_mode == "auto_approve_writes_only":
+            return action != "write_file"
+        return True
 
     # read_file ----------------------------------------------------------
 
@@ -190,8 +216,9 @@ class Tools:
                 padding=(0, 1),
             ))
 
-            if Prompt.ask("[tool.write]Apply this write?[/tool.write]", choices=["y", "n"], default="y") != "y":
-                return "USER DECLINED the write."
+            if self._should_confirm("write_file"):
+                if Prompt.ask("[tool.write]Apply this write?[/tool.write]", choices=["y", "n"], default="y") != "y":
+                    return "USER DECLINED the write."
 
             self.undo_stack.append({
                 "type": "write_file",
@@ -201,7 +228,7 @@ class Tools:
             })
 
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(content)
+            p.write_text(content, encoding="utf-8")
             lines = len(content.splitlines())
             console.print(_tool_line("success", "write", f"saved {lines} lines -> {path}"))
             return f"OK: wrote {len(content)} chars to {path}"
@@ -226,8 +253,9 @@ class Tools:
                 padding=(0, 1),
             ))
 
-            if Prompt.ask("[tool.write]Apply this removal?[/tool.write]", choices=["y", "n"], default="n") != "y":
-                return "USER DECLINED the removal."
+            if self._should_confirm("remove_file"):
+                if Prompt.ask("[tool.write]Apply this removal?[/tool.write]", choices=["y", "n"], default="n") != "y":
+                    return "USER DECLINED the removal."
 
             self.undo_stack.append({
                 "type": "remove_file",
@@ -266,8 +294,9 @@ class Tools:
             border_style="tool.shell",
             padding=(0, 1),
         ))
-        if Prompt.ask("[tool.shell]Run this command?[/tool.shell]", choices=["y", "n"], default="n") != "y":
-            return "USER DECLINED running the command."
+        if self._should_confirm("run_shell"):
+            if Prompt.ask("[tool.shell]Run this command?[/tool.shell]", choices=["y", "n"], default="n") != "y":
+                return "USER DECLINED running the command."
 
         self.undo_stack.append({
             "type": "run_shell",
@@ -279,6 +308,7 @@ class Tools:
                 command,
                 shell=True,
                 cwd=self.workdir,
+                env=self._safe_child_env(),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,  # prevent interactive programs from hanging silently
@@ -287,9 +317,22 @@ class Tools:
                 errors="replace",
             )
             output_lines: list[str] = []
+            output_lock = threading.Lock()
+            timed_out = False
+
+            def _read_stdout():
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    with output_lock:
+                        output_lines.append(line.rstrip("\n"))
+
+            reader = threading.Thread(target=_read_stdout, daemon=True)
+            reader.start()
 
             def _output_panel(note: str = "") -> Panel:
-                lines = "\n".join(output_lines[-200:]) if output_lines else "(running...)"
+                with output_lock:
+                    snapshot = list(output_lines[-200:])
+                lines = "\n".join(snapshot) if snapshot else "(running...)"
                 body = Text((note + "\n" + lines) if note else lines, style=META)
                 return Panel(
                     body,
@@ -298,28 +341,49 @@ class Tools:
                     padding=(0, 1),
                 )
 
+            import time as _time
+            deadline = _time.monotonic() + SHELL_TIMEOUT_SECONDS
+
             with Live(_output_panel(), console=console, refresh_per_second=12, transient=False) as live:
-                for line in proc.stdout:  # type: ignore[union-attr]
-                    output_lines.append(line.rstrip("\n"))
+                while proc.poll() is None:
                     live.update(_output_panel())
+                    if _time.monotonic() >= deadline:
+                        timed_out = True
+                        if os.name == "nt":
+                            subprocess.run(
+                                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                        else:
+                            proc.kill()
+                        break
+                    _time.sleep(0.08)
 
                 try:
-                    rc = proc.wait(timeout=120)
+                    rc = proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-                    output_lines.append("[process timed out after 120s]")
                     rc = proc.wait(timeout=5)
 
+                reader.join(timeout=2)
+                if timed_out:
+                    with output_lock:
+                        output_lines.append(f"[process timed out after {SHELL_TIMEOUT_SECONDS}s]")
+
                 # Detect likely stdin-hang: non-zero exit, no output at all
+                with output_lock:
+                    final_snapshot = list(output_lines)
+
                 stdin_hint = ""
-                if rc != 0 and not output_lines:
+                if rc != 0 and not final_snapshot:
                     stdin_hint = (
                         "[hint: no output produced — program may have called input() and got EOFError "
                         "because stdin is closed. Write a pytest test file instead of running interactively.]"
                     )
 
                 status_style = SUCCESS if rc == 0 else ERROR
-                final_text = ("\n".join(output_lines[-200:]) if output_lines else "(no output)")
+                final_text = ("\n".join(final_snapshot[-200:]) if final_snapshot else "(no output)")
                 if stdin_hint:
                     final_text = stdin_hint + "\n" + final_text
                 live.update(Panel(
@@ -329,7 +393,7 @@ class Tools:
                     padding=(0, 1),
                 ))
 
-            out = "\n".join(output_lines)
+            out = "\n".join(final_snapshot)
             result = out[:8000] if out else f"(exit code {rc}, no output)"
             if stdin_hint:
                 result = stdin_hint + "\n" + result
@@ -376,8 +440,22 @@ class Tools:
 
     # dispatcher ---------------------------------------------------------
 
-    def dispatch(self, name: str, args: dict) -> str:
-        fn = getattr(self, name, None)
+    def dispatch(self, name: str, args: dict, allowed_tools: set[str] | list[str] | None = None) -> str:
+        allowed_map = {
+            "read_file": self.read_file,
+            "write_file": self.write_file,
+            "list_dir": self.list_dir,
+            "run_shell": self.run_shell,
+            "remove_file": self.remove_file,
+        }
+        fn = allowed_map.get(name)
         if fn is None:
-            return f"ERROR: unknown tool '{name}'"
-        return fn(**args)
+            return f"ERROR: unknown or disallowed tool '{name}'"
+        if allowed_tools is not None and name not in allowed_tools:
+            return f"ERROR: tool '{name}' is not permitted in this workflow."
+        if not isinstance(args, dict):
+            return f"ERROR: invalid arguments for tool '{name}'."
+        try:
+            return fn(**args)
+        except TypeError as e:
+            return f"ERROR: invalid arguments for tool '{name}': {e}"

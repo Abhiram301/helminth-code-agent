@@ -42,7 +42,7 @@ from helminth.theme import console, LOGO
 from helminth.cli import print_banner, print_help, run_turn
 from helminth.tools import Tools
 
-WORKDIR = Path("c:/Users/abhir/Projects/helminth")
+WORKDIR = Path(__file__).resolve().parent
 tools = Tools(WORKDIR)
 messages_base = [{"role": "system", "content": "You are helminth."}]
 

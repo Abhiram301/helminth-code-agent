@@ -95,8 +95,8 @@ Workflows are saved in `~/.helminth/workflows/` (global) or
 ### Quick dev install
 
 ```bash
-git clone https://github.com/abhir/helminth
-cd helminth
+git clone https://github.com/Abhiram301/helminth-code-agent
+cd helminth-code-agent
 pip install -e .
 helminth
 ```

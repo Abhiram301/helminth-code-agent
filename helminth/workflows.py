@@ -1,10 +1,31 @@
 import os
+import re
 import shutil
 from pathlib import Path
 import yaml
 from typing import Optional
 
 from .config import CONFIG_DIR
+
+_SAFE_WORKFLOW_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def validate_workflow_name(name: str) -> str:
+    cleaned = (name or "").strip()
+    if not _SAFE_WORKFLOW_NAME_RE.match(cleaned):
+        raise ValueError(
+            "Invalid workflow name. Use 1-64 characters: letters, digits, '-' or '_' (must start with letter/digit)."
+        )
+    return cleaned
+
+
+def _safe_workflow_path(base_dir: Path, name: str) -> Path:
+    safe_name = validate_workflow_name(name)
+    resolved_base = base_dir.resolve()
+    target = (resolved_base / f"{safe_name}.md").resolve()
+    if not target.is_relative_to(resolved_base):
+        raise ValueError("Workflow path escapes workflows directory.")
+    return target
 
 
 def _ensure_global_workflows_dir() -> Path:
@@ -40,15 +61,26 @@ def _parse_workflow_file(path: Path, source: str) -> Optional[dict]:
         name = frontmatter.get("name")
         if not name:
             name = path.stem
+        try:
+            name = validate_workflow_name(str(name))
+        except ValueError:
+            return None
+
+        raw_tools = frontmatter.get("tools", "all")
+        if raw_tools != "all":
+            if isinstance(raw_tools, list):
+                raw_tools = [t for t in raw_tools if isinstance(t, str)]
+            else:
+                raw_tools = []
             
         return {
             "name": name,
-            "description": frontmatter.get("description", ""),
-            "model_tier": frontmatter.get("model_tier", ""),
-            "tools": frontmatter.get("tools", "all"),
-            "permission_mode": frontmatter.get("permission_mode", ""),
-            "max_iterations": frontmatter.get("max_iterations", 10),
-            "stop_condition": frontmatter.get("stop_condition", ""),
+            "description": str(frontmatter.get("description", "")),
+            "model_tier": str(frontmatter.get("model_tier", "")),
+            "tools": raw_tools,
+            "permission_mode": str(frontmatter.get("permission_mode", "")),
+            "max_iterations": int(frontmatter.get("max_iterations", 10)) if isinstance(frontmatter.get("max_iterations", 10), int) else 10,
+            "stop_condition": str(frontmatter.get("stop_condition", "")),
             "body": body,
             "source": source,
             "path": path,
@@ -58,7 +90,11 @@ def _parse_workflow_file(path: Path, source: str) -> Optional[dict]:
 
 
 def get_all_workflows(workdir: Path) -> dict[str, dict]:
-    """Return dict of name -> workflow dict, with project overriding global."""
+    """Return dict of name -> workflow dict.
+
+    Project-local workflows cannot silently shadow global/bundled workflows;
+    collisions are exposed under 'project:<name>' instead.
+    """
     workflows = {}
     
     # Global
@@ -73,7 +109,12 @@ def get_all_workflows(workdir: Path) -> dict[str, dict]:
     for f in project_dir.glob("*.md"):
         wf = _parse_workflow_file(f, "project")
         if wf:
-            workflows[wf["name"]] = wf
+            wf_name = wf["name"]
+            if wf_name in workflows:
+                shadow_key = f"project:{wf_name}"
+                workflows[shadow_key] = wf
+            else:
+                workflows[wf_name] = wf
             
     return workflows
 
@@ -84,32 +125,34 @@ def get_workflow(name: str, workdir: Path) -> Optional[dict]:
 
 
 def save_workflow(name: str, frontmatter: dict, body: str, is_global: bool, workdir: Path) -> Path:
+    safe_name = validate_workflow_name(name)
     if is_global:
         dest_dir = _ensure_global_workflows_dir()
     else:
         dest_dir = _ensure_project_workflows_dir(workdir)
         
     # Ensure name is in frontmatter
-    frontmatter["name"] = name
+    frontmatter["name"] = safe_name
     
     yaml_content = yaml.safe_dump(frontmatter, sort_keys=False)
     content = f"---\n{yaml_content}---\n\n{body}\n"
     
-    file_path = dest_dir / f"{name}.md"
+    file_path = _safe_workflow_path(dest_dir, safe_name)
     file_path.write_text(content, encoding="utf-8")
     return file_path
 
 
 def delete_workflow(name: str, workdir: Path) -> bool:
+    safe_name = validate_workflow_name(name)
     # Delete from project first if exists, else global
     project_dir = _ensure_project_workflows_dir(workdir)
-    p_path = project_dir / f"{name}.md"
+    p_path = _safe_workflow_path(project_dir, safe_name)
     if p_path.exists():
         p_path.unlink()
         return True
         
     global_dir = _ensure_global_workflows_dir()
-    g_path = global_dir / f"{name}.md"
+    g_path = _safe_workflow_path(global_dir, safe_name)
     if g_path.exists():
         g_path.unlink()
         return True
