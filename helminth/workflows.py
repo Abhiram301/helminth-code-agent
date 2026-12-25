@@ -8,6 +8,21 @@ from typing import Optional
 from .config import CONFIG_DIR
 
 _SAFE_WORKFLOW_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+MAX_WORKFLOW_BYTES = 100_000
+
+
+def _contains_yaml_alias(frontmatter_text: str) -> bool:
+    """Detect YAML aliases/anchors to prevent 'billion laughs' expansion DoS."""
+    try:
+        for event in yaml.parse(frontmatter_text):
+            if isinstance(event, (yaml.AliasEvent, yaml.events.MappingStartEvent, yaml.events.SequenceStartEvent)):
+                if isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None):
+                    return True
+            elif getattr(event, "anchor", None):
+                return True
+    except yaml.YAMLError:
+        return True
+    return False
 
 
 def validate_workflow_name(name: str) -> str:
@@ -47,6 +62,8 @@ def _ensure_project_workflows_dir(workdir: Path) -> Path:
 
 def _parse_workflow_file(path: Path, source: str) -> Optional[dict]:
     try:
+        if path.stat().st_size > MAX_WORKFLOW_BYTES:
+            return None
         content = path.read_text(encoding="utf-8")
         if not content.startswith("---"):
             return None
@@ -54,15 +71,22 @@ def _parse_workflow_file(path: Path, source: str) -> Optional[dict]:
         parts = content.split("---", 2)
         if len(parts) < 3:
             return None
+
+        if _contains_yaml_alias(parts[1]):
+            return None
             
         frontmatter = yaml.safe_load(parts[1]) or {}
+        if not isinstance(frontmatter, dict):
+            return None
         body = parts[2].strip()
         
         name = frontmatter.get("name")
         if not name:
             name = path.stem
+        if not isinstance(name, str):
+            return None
         try:
-            name = validate_workflow_name(str(name))
+            name = validate_workflow_name(name)
         except ValueError:
             return None
 
@@ -73,13 +97,19 @@ def _parse_workflow_file(path: Path, source: str) -> Optional[dict]:
             else:
                 raw_tools = []
             
+        raw_max_iter = frontmatter.get("max_iterations", 10)
+        if isinstance(raw_max_iter, int) and not isinstance(raw_max_iter, bool):
+            max_iterations = max(1, min(50, raw_max_iter))
+        else:
+            max_iterations = 10
+
         return {
             "name": name,
             "description": str(frontmatter.get("description", "")),
             "model_tier": str(frontmatter.get("model_tier", "")),
             "tools": raw_tools,
             "permission_mode": str(frontmatter.get("permission_mode", "")),
-            "max_iterations": int(frontmatter.get("max_iterations", 10)) if isinstance(frontmatter.get("max_iterations", 10), int) else 10,
+            "max_iterations": max_iterations,
             "stop_condition": str(frontmatter.get("stop_condition", "")),
             "body": body,
             "source": source,

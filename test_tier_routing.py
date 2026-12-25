@@ -63,3 +63,36 @@ def test_run_turn_fallback_on_error(mock_print, mock_stream):
     assert len(messages) == 1
     assert messages[0]["role"] == "assistant"
     assert messages[0]["content"] == "Success on backup!"
+
+
+@patch("helminth.config._load_model_options")
+def test_free_openrouter_model_never_routes_to_paid(mock_load):
+    mock_load.return_value = ([
+        {"id": "google/gemma-4-26b-a4b-it:free", "free": True, "tool_use": True, "standard_chat": True},
+        {"id": "nvidia/nemotron-3-super-120b-a12b:free", "free": True, "tool_use": True, "standard_chat": True},
+        {"id": "openai/gpt-5.4-pro", "free": False, "tool_use": True, "standard_chat": True},
+    ], "mock")
+
+    model, ok = _resolve_tier_model("openrouter", "key", "", "high", "google/gemma-4-26b-a4b-it:free")
+    assert ok is True
+    assert model == "nvidia/nemotron-3-super-120b-a12b:free"
+    assert "gpt-5.4-pro" not in model
+
+
+def test_402_error_panel_uses_actual_provider():
+    from helminth.cli import _structured_error_panel
+
+    mistral_panel = _structured_error_panel({"code": 402, "message": "Payment required"}, "codestral-2508", provider="mistral")
+    assert "Mistral AI" in mistral_panel.renderable.plain
+    assert "openrouter.ai" not in mistral_panel.renderable.plain
+
+    or_panel = _structured_error_panel({"code": 402, "message": "Payment required"}, "m", provider="openrouter")
+    assert "openrouter.ai/credits" in or_panel.renderable.plain
+
+
+def test_no_model_overwrite_and_backup_model_reset():
+    from pathlib import Path
+    src = Path("helminth/cli.py").read_text(encoding="utf-8")
+    assert "model = active_model" not in src
+    assert "backup_model = new_model" in src
+    assert "backup_model = cfg.get(\"backup_model\", model)" in src

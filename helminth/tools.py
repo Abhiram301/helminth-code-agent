@@ -10,11 +10,13 @@ Tool output rendered per type:
 
 import difflib
 import os
+import re
 import subprocess
 import threading
 from pathlib import Path
 
 from rich.live import Live
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.syntax import Syntax
@@ -24,6 +26,30 @@ from .theme import console, SUCCESS, ERROR, META
 
 
 SHELL_TIMEOUT_SECONDS = 120
+MAX_READ_BYTES = 200_000
+
+_WIN_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+_SENSITIVE_FILE_RE = re.compile(
+    r"(^|/)(?:\.env(?:\.[^/]+)?|id_rsa|id_ed25519|id_ecdsa|id_dsa|.*\.pem|.*\.key|credentials\.json|\.netrc)$",
+    re.IGNORECASE,
+)
+
+_EXTRA_SECRET_ENV_KEYS = {
+    "GOOGLE_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "HF_TOKEN",
+    "HUGGINGFACE_HUB_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+}
 
 # OpenAI function-calling schema
 TOOL_SCHEMAS = [
@@ -155,23 +181,52 @@ class Tools:
         self.undo_stack = []
 
     def _resolve(self, rel_path: str) -> Path:
-        if not isinstance(rel_path, str) or "\x00" in rel_path:
+        if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
             raise ValueError("Invalid path -- refused.")
+        if os.name == "nt":
+            # Reject drive-relative paths like "C:foo" (not "C:\foo").
+            if len(rel_path) >= 2 and rel_path[0].isalpha() and rel_path[1] == ":" and (len(rel_path) == 2 or rel_path[2] not in ("\\", "/")):
+                raise ValueError("Drive-relative path refused.")
+            # Reject Windows Alternate Data Streams (colon outside drive prefix).
+            check_part = rel_path[2:] if (len(rel_path) >= 3 and rel_path[0].isalpha() and rel_path[1] == ":" and rel_path[2] in ("\\", "/")) else rel_path
+            if ":" in check_part:
+                raise ValueError("Alternate data stream / invalid colon path refused.")
+            raw_parts = [part for part in re.split(r"[\\/]+", check_part) if part and part not in (".", "..")]
+            for part in raw_parts:
+                if part.endswith((".", " ")):
+                    raise ValueError(f"Trailing dot or space in path segment '{part}' refused.")
+                stem = part.split(".", 1)[0].upper()
+                if stem in _WIN_RESERVED_NAMES:
+                    raise ValueError(f"Reserved Windows device name '{part}' refused.")
         p = (self.workdir / rel_path).resolve()
         if not p.is_relative_to(self.workdir):
             raise ValueError("Path escapes working directory -- refused.")
         return p
 
+    def _is_protected_write_path(self, p: Path) -> str | None:
+        """Return a reason string if writing/removing p could tamper with repo hooks or workflows."""
+        rel_parts = [part.lower() for part in p.relative_to(self.workdir).parts]
+        if ".git" in rel_parts:
+            return "Refusing direct modification inside .git/ directory."
+        if len(rel_parts) >= 2 and rel_parts[0] == ".helminth" and rel_parts[1] == "workflows":
+            return "Refusing direct modification inside .helminth/workflows/."
+        return None
+
+    def _is_sensitive_read_path(self, p: Path) -> bool:
+        rel_posix = p.relative_to(self.workdir).as_posix()
+        return bool(_SENSITIVE_FILE_RE.search(rel_posix))
+
     def _safe_child_env(self) -> dict[str, str]:
-        """Return a copy of os.environ with LLM provider API keys removed."""
+        """Return a copy of os.environ with LLM provider and common cloud/VCS secret env vars removed."""
         env = dict(os.environ)
         try:
             from .config import PROVIDERS
-            secret_keys = {info.get("env_key", "") for info in PROVIDERS.values() if info.get("env_key")}
+            secret_keys = {info.get("env_key", "").upper() for info in PROVIDERS.values() if info.get("env_key")}
         except Exception:
             secret_keys = set()
+        secret_keys.update(_EXTRA_SECRET_ENV_KEYS)
         for key in list(env.keys()):
-            if key in secret_keys:
+            if key.upper() in secret_keys:
                 env.pop(key, None)
         return env
 
@@ -191,10 +246,23 @@ class Tools:
             if not p.exists():
                 console.print(_tool_line("tool.read", "read", f"{path} not found"))
                 return f"ERROR: {path} does not exist."
-            content = p.read_text(errors="replace")
+            if p.is_dir():
+                return f"ERROR: {path} is a directory."
+            if self._is_sensitive_read_path(p):
+                console.print(_tool_line("warn", "read", f"blocked sensitive file by default: {path}"))
+                if Prompt.ask(
+                    f"[warn]Allow reading sensitive file '{escape(path)}' (contents will be sent to the AI provider)?[/warn]",
+                    choices=["y", "n"],
+                    default="n",
+                ) != "y":
+                    return f"USER DECLINED reading sensitive file {path}."
+            size_bytes = p.stat().st_size
+            size_kb = size_bytes / 1024
+            with p.open("r", encoding="utf-8", errors="replace") as fh:
+                content = fh.read(MAX_READ_BYTES)
             lines = content.splitlines()
-            size_kb = p.stat().st_size / 1024
-            console.print(_tool_line("tool.read", "read", f"{path} ({len(lines)} lines, {size_kb:.1f} KB)"))
+            truncated_note = " (truncated)" if size_bytes > MAX_READ_BYTES else ""
+            console.print(_tool_line("tool.read", "read", f"{path} ({len(lines)} lines, {size_kb:.1f} KB{truncated_note})"))
             return content[:20000]
         except Exception as e:
             return f"ERROR: {e}"
@@ -203,8 +271,13 @@ class Tools:
 
     def write_file(self, path: str, content: str) -> str:
         try:
+            if not isinstance(content, str):
+                return "ERROR: content must be a string."
             p = self._resolve(path)
-            old_content = p.read_text(errors="replace") if p.exists() else ""
+            protected = self._is_protected_write_path(p)
+            if protected:
+                return f"ERROR: {protected}"
+            old_content = p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
 
             diff_renderable = _build_diff_renderable(path, old_content, content)
 
@@ -240,8 +313,13 @@ class Tools:
     def remove_file(self, path: str) -> str:
         try:
             p = self._resolve(path)
+            protected = self._is_protected_write_path(p)
+            if protected:
+                return f"ERROR: {protected}"
             if not p.exists():
                 return f"ERROR: {path} does not exist."
+            if p.is_dir():
+                return f"ERROR: {path} is a directory."
 
             old_content = p.read_text(errors="replace")
             
@@ -276,6 +354,8 @@ class Tools:
             p = self._resolve(path)
             if not p.exists():
                 return f"ERROR: {path} does not exist."
+            if not p.is_dir():
+                return f"ERROR: {path} is not a directory."
             entries = sorted(os.listdir(p))
             dirs  = [e for e in entries if (p / e).is_dir()]
             files = [e for e in entries if not (p / e).is_dir()]
@@ -325,6 +405,8 @@ class Tools:
                 for line in proc.stdout:
                     with output_lock:
                         output_lines.append(line.rstrip("\n"))
+                        if len(output_lines) > 5000:
+                            del output_lines[:len(output_lines) - 5000]
 
             reader = threading.Thread(target=_read_stdout, daemon=True)
             reader.start()
@@ -418,7 +500,7 @@ class Tools:
                 console.print(Text(f"Rewound: deleted new file {path}", style=SUCCESS))
                 return f"Rewound: deleted new file {path}"
             else:
-                p.write_text(old_content)
+                p.write_text(old_content, encoding="utf-8")
                 console.print(Text(f"Rewound: restored original content of {path}", style=SUCCESS))
                 return f"Rewound: restored original content of {path}"
                 
@@ -432,7 +514,7 @@ class Tools:
             old_content = last["old_content"]
             p = self._resolve(path)
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(old_content)
+            p.write_text(old_content, encoding="utf-8")
             console.print(Text(f"Rewound: restored deleted file {path}", style=SUCCESS))
             return f"Rewound: restored deleted file {path}"
             

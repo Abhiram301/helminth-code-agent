@@ -12,6 +12,7 @@ Each yielded dict is one of:
   {"type": "error",    "message": str}
 """
 
+import ipaddress
 import json
 import re
 from copy import deepcopy
@@ -23,10 +24,16 @@ from urllib.parse import urlparse
 import requests
 
 _SECRET_PATTERNS = [
-    re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]{8,}", re.IGNORECASE),
-    re.compile(r"\b(sk-(?:or-|ant-|proj-)?)[A-Za-z0-9._\-]{8,}\b"),
+    re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}", re.IGNORECASE),
+    re.compile(r"((?:x-api-key|x-goog-api-key|authorization)\s*[:=]\s*)([^\s,;\"']{6,})", re.IGNORECASE),
+    re.compile(r"\b(sk-(?:or-|ant-|proj-)?)[A-Za-z0-9._\-+/=]{6,}\b"),
+    re.compile(r"\b(sk_(?:live|test)_)[A-Za-z0-9._\-]{6,}\b"),
     re.compile(r"\b(AIza)[0-9A-Za-z_\-]{20,}\b"),
     re.compile(r"\b(ghp_|github_pat_)[0-9A-Za-z_]{16,}\b"),
+    re.compile(r"\b(gsk_|xai-|csk-|pplx-|fw_|r8_)[A-Za-z0-9._\-]{12,}\b"),
+    re.compile(r'("(?:api_key|apiKey|api-key|access_token|token)"\s*:\s*")[^"]{6,}(")', re.IGNORECASE),
+    re.compile(r"([?&](?:api_key|key|token|access_token)=)[^&\s\"']{6,}", re.IGNORECASE),
+    re.compile(r"\b([A-Z][A-Z0-9_]*(?:API_KEY|TOKEN|SECRET)=)([^\s\"']{6,})"),
 ]
 
 
@@ -36,22 +43,36 @@ def redact_secrets(text: str) -> str:
         return text
     redacted = text
     for pat in _SECRET_PATTERNS:
-        redacted = pat.sub(r"\1[REDACTED]", redacted)
+        if pat.groups == 2 and pat.pattern.startswith('("'):
+            redacted = pat.sub(r"\1[REDACTED]\2", redacted)
+        else:
+            redacted = pat.sub(r"\1[REDACTED]", redacted)
     return redacted
+
+
+def _strip_url_query(url: str) -> str:
+    """Return URL without query string or fragment so secrets aren't cached."""
+    parsed = urlparse(url)
+    return parsed._replace(query="", fragment="").geturl()
 
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 BLOCKED_METADATA_HOSTS = {"169.254.169.254", "metadata.google.internal", "metadata.goog"}
+MAX_DEBUG_LOG_BYTES = 5 * 1024 * 1024
+MAX_RETRY_AFTER_SECONDS = 120
 
 
 def validate_custom_url(url: str) -> str:
     """Validate a user-supplied custom endpoint URL.
 
     Requires https:// for remote hosts; allows http:// only for loopback addresses
-    (e.g., local Ollama/vLLM servers). Blocks embedded credentials and cloud metadata hosts.
+    (e.g., local Ollama/vLLM servers). Blocks control chars/whitespace, embedded
+    credentials, link-local IPs (including IPv6-mapped IPv4), and cloud metadata hosts.
     """
     cleaned = (url or "").strip()
     if not cleaned:
         raise ValueError("Custom endpoint URL cannot be empty.")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError("Custom endpoint URL must not contain whitespace or control characters.")
     parsed = urlparse(cleaned)
     if parsed.scheme not in ("https", "http"):
         raise ValueError(f"Unsupported URL scheme '{parsed.scheme}'. Use https://.")
@@ -59,10 +80,25 @@ def validate_custom_url(url: str) -> str:
         raise ValueError("Custom endpoint URL must include a hostname.")
     if parsed.username or parsed.password:
         raise ValueError("Custom endpoint URL must not contain embedded credentials.")
-    host = parsed.hostname.lower()
+
+    host = parsed.hostname.lower().rstrip(".")
     if host in BLOCKED_METADATA_HOSTS:
         raise ValueError(f"Refusing cloud metadata endpoint host '{host}'.")
-    if parsed.scheme == "http" and host not in LOOPBACK_HOSTS:
+
+    is_loopback = host in LOOPBACK_HOSTS
+    try:
+        ip = ipaddress.ip_address(host)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_link_local or str(ip) in BLOCKED_METADATA_HOSTS:
+            raise ValueError(f"Refusing link-local/metadata endpoint IP '{host}'.")
+        if ip.is_loopback:
+            is_loopback = True
+    except ValueError as e:
+        if "Refusing" in str(e):
+            raise
+
+    if parsed.scheme == "http" and not is_loopback:
         raise ValueError(
             "Plain HTTP custom endpoints are only allowed for localhost/127.0.0.1/::1. "
             "Use https:// for remote endpoints to protect your API key."
@@ -85,7 +121,7 @@ def _iter_sse(response: requests.Response, raw_lines: list[str] | None = None) -
             continue
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8", errors="replace")
-        if raw_lines is not None:
+        if raw_lines is not None and len(raw_lines) < 200:
             raw_lines.append(raw)
         if raw.startswith("data:"):
             payload = raw[5:].strip()
@@ -117,6 +153,8 @@ def _accumulate_tool_calls(tool_call_chunks: dict, delta_tcs: list):
 
 def _append_debug_log(provider: str, model: str, raw_body: str, structured_prefix: str = ""):
     DEBUG_LOG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if DEBUG_LOG.exists() and DEBUG_LOG.stat().st_size > MAX_DEBUG_LOG_BYTES:
+        DEBUG_LOG.write_text("", encoding="utf-8")
     timestamp = datetime.now(timezone.utc).isoformat()
     safe_body = redact_secrets(raw_body)
     with DEBUG_LOG.open("a", encoding="utf-8") as handle:
@@ -157,15 +195,23 @@ def _handle_http_error(e: requests.HTTPError, provider: str, model: str) -> dict
                     
                 err_event["provider_error_code"] = metadata.get("provider_error_code") or err.get("type") or err.get("code")
                 err_event["limit_source"] = metadata.get("limit_source")
-                err_event["retry_after_seconds"] = metadata.get("retry_after_seconds")
+                raw_retry = metadata.get("retry_after_seconds")
+                if raw_retry is None and "Retry-After" in response.headers:
+                    raw_retry = response.headers["Retry-After"]
+                if raw_retry is not None and not isinstance(raw_retry, bool):
+                    try:
+                        parsed_retry = int(raw_retry)
+                        if parsed_retry > 0:
+                            err_event["retry_after_seconds"] = min(parsed_retry, MAX_RETRY_AFTER_SECONDS)
+                        else:
+                            err_event["retry_after_seconds"] = None
+                    except (TypeError, ValueError):
+                        err_event["retry_after_seconds"] = None
+                else:
+                    err_event["retry_after_seconds"] = None
+
                 err_event["raw_message"] = redact_secrets(str(metadata.get("raw") or err.get("message") or ""))
                 err_event["remedy_hint"] = metadata.get("remedy_hint")
-                
-                if not err_event.get("retry_after_seconds") and "Retry-After" in response.headers:
-                    try:
-                        err_event["retry_after_seconds"] = int(response.headers["Retry-After"])
-                    except ValueError:
-                        pass
                         
                 prefix_parts = [str(response.status_code)]
                 if err_event.get("provider_error_code"):
@@ -205,8 +251,13 @@ def _load_model_cache(provider: str) -> dict | None:
 
 def _save_model_cache(provider: str, payload: dict):
     MODEL_CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _cache_path(provider).write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    _cache_path(provider).chmod(0o600)
+    cache_file = _cache_path(provider)
+    cache_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    try:
+        from .config import restrict_file_permissions
+        restrict_file_permissions(cache_file)
+    except Exception:
+        cache_file.chmod(0o600)
 
 
 def _parse_timestamp(value: str | None) -> datetime | None:
@@ -288,7 +339,9 @@ def _sort_openrouter_models(models: list[dict]) -> list[dict]:
 
 
 def _request_json(url: str, headers: dict) -> dict:
-    resp = requests.get(url, headers=headers, timeout=60)
+    resp = requests.get(url, headers=headers, timeout=60, allow_redirects=False)
+    if 300 <= resp.status_code < 400:
+        raise ValueError(f"Refusing redirect ({resp.status_code}) from provider endpoint.")
     resp.raise_for_status()
     data = resp.json()
     if not isinstance(data, dict):
@@ -421,7 +474,7 @@ def get_live_model_catalog(
 
     payload = {
         "provider": provider,
-        "source_url": source_url,
+        "source_url": _strip_url_query(source_url),
         "fetched_at": datetime.now(timezone.utc).isoformat(),
         "models": models,
     }
@@ -464,8 +517,11 @@ def _openai_compat_stream(
     try:
         resp = requests.post(
             base_url, headers=headers, json=payload,
-            stream=True, timeout=120,
+            stream=True, timeout=120, allow_redirects=False,
         )
+        if 300 <= resp.status_code < 400:
+            yield {"type": "error", "message": f"Refusing redirect ({resp.status_code}) from provider endpoint."}
+            return
         resp.raise_for_status()
     except requests.HTTPError as e:
         yield _handle_http_error(e, provider, model)
@@ -603,7 +659,11 @@ def _anthropic_stream(
         resp = requests.post(
             "https://api.anthropic.com/v1/messages",
             headers=headers, json=payload, stream=True, timeout=120,
+            allow_redirects=False,
         )
+        if 300 <= resp.status_code < 400:
+            yield {"type": "error", "message": f"Refusing redirect ({resp.status_code}) from Anthropic endpoint."}
+            return
         resp.raise_for_status()
     except requests.HTTPError as e:
         yield _handle_http_error(e, provider, model)

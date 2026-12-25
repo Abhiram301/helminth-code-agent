@@ -11,3 +11,4 @@ __pycache__/
 .pytest_cache/
 openrouter_models.json
 or_models.json
+.helminth/

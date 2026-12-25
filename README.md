@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/helminth_logo.png" alt="Helminth Logo" width="128" />
+</p>
+
 # Helminth — A Multi-Provider Terminal Coding Agent
 
 Helminth runs in your terminal and lets you code with any LLM provider

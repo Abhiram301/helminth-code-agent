@@ -11,6 +11,7 @@ dependencies = [
     "requests>=2.31",
     "rich>=13.7",
     "questionary>=2.1",
+    "PyYAML>=6.0",
 ]
 
 [project.scripts]

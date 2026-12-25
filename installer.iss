@@ -171,7 +171,7 @@ begin
     RemoveFromPath(ExpandConstant('{app}'));
 
     // If user chose to delete all saved data, remove ~/.helminth/
-    if RemoveData then
+    if RemoveData and (GetEnv('USERPROFILE') <> '') then
     begin
       // %USERPROFILE%\.helminth is the actual location used by the app
       DataDir := GetEnv('USERPROFILE') + '\.helminth';

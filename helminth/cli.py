@@ -4,6 +4,7 @@ helminth.cli -- main entry point with full Rich UI polish.
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -210,7 +211,7 @@ def _spinner_panel(message: str) -> Panel:
 
 
 
-def _structured_error_panel(error_event: dict, active_model: str) -> Panel:
+def _structured_error_panel(error_event: dict, active_model: str, provider: str = "") -> Panel:
     code = error_event.get("code")
     limit_source = error_event.get("limit_source")
     raw_msg = error_event.get("raw_message") or error_event.get("message", "Unknown error")
@@ -231,7 +232,11 @@ def _structured_error_panel(error_event: dict, active_model: str) -> Panel:
     elif code == 402:
         title = "▸ no credits"
         style = ERROR
-        msg = Text(f"Payment required. Please check your credits at openrouter.ai/credits\n", style=ERROR)
+        if provider == "openrouter":
+            msg = Text("Payment required. Please check your credits at openrouter.ai/credits\n", style=ERROR)
+        else:
+            p_label = _provider_label(provider) if provider else "the provider"
+            msg = Text(f"Payment required by {p_label}. Please check your billing/credits or switch providers with /model.\n", style=ERROR)
     
     if remedy_hint:
         hint_key = f"{code}:{remedy_hint}"
@@ -285,8 +290,22 @@ def _render_banner(project_name: str, workdir: Path, provider: str, model: str) 
     )
 
 
+def _warn_if_system_dir(workdir: Path):
+    if os.name == "nt":
+        try:
+            win_dir = Path(os.environ.get("WINDIR", r"C:\Windows")).resolve()
+            if workdir == win_dir or workdir.is_relative_to(win_dir):
+                console.print(Text(
+                    f"⚠ Working directory is inside Windows system folder ({workdir}). Use /dir <your-project> before editing files.",
+                    style=WARN,
+                ))
+        except Exception:
+            pass
+
+
 def print_banner(project_name: str, workdir: Path, provider: str, model: str):
     console.print(_render_banner(project_name, workdir, provider, model))
+    _warn_if_system_dir(workdir)
 
 
 def print_help():
@@ -346,11 +365,20 @@ def _status_line(model: str, usage: dict, elapsed: float, permission_mode: str) 
     )
 
 
+def _is_free_model(model_id: str, model_entry: dict | None = None) -> bool:
+    if model_entry and model_entry.get("free") is True:
+        return True
+    return str(model_id).lower().endswith(":free")
+
+
 def _resolve_tier_model(provider: str, api_key: str, custom_url: str, target_tier: str, default_model: str) -> tuple[str, bool]:
     from .config import _load_model_options
     models, _ = _load_model_options(provider, api_key, custom_url)
     if not models:
         return default_model, False
+
+    default_entry = next((m for m in models if m.get("id") == default_model), None)
+    prefer_free = provider == "openrouter" and _is_free_model(default_model, default_entry)
         
     low_keywords = ["mini", "flash", "haiku", "8b", "micro", "tiny", "lite"]
     high_keywords = ["pro", "opus", "sonnet", "large", "max", "70b", "120b", "405b", "gpt-4", "gpt-5", "o1", "o3"]
@@ -360,6 +388,8 @@ def _resolve_tier_model(provider: str, api_key: str, custom_url: str, target_tie
     
     for m in models:
         if m.get("tool_use") is False or m.get("standard_chat") is False:
+            continue
+        if prefer_free and not _is_free_model(m.get("id", ""), m):
             continue
             
         mid = m["id"].lower()
@@ -406,7 +436,13 @@ def run_turn(
 
     original_permission_mode = tools.permission_mode
     if workflow and workflow.get("permission_mode"):
-        tools.permission_mode = workflow["permission_mode"]
+        if workflow.get("source") == "project":
+            console.print(Text(
+                f"Note: ignoring permission_mode='{workflow['permission_mode']}' from untrusted project-local workflow.",
+                style=WARN,
+            ))
+        else:
+            tools.permission_mode = workflow["permission_mode"]
 
     try:
         while True:
@@ -468,7 +504,7 @@ def run_turn(
                             elif event_type == "error":
                                 saw_error = True
                                 last_error_event = event
-                                live.update(_structured_error_panel(event, active_model))
+                                live.update(_structured_error_panel(event, active_model, provider))
 
                             elif event_type == "empty_response":
                                 live.update(_empty_response_panel(active_model, event.get("raw_body")))
@@ -489,7 +525,14 @@ def run_turn(
 
                 if saw_error:
                     retry_secs = last_error_event.get("retry_after_seconds")
-                    if retry_secs and attempt < MAX_RETRIES and not interrupt_flag:
+                    if (
+                        isinstance(retry_secs, int)
+                        and not isinstance(retry_secs, bool)
+                        and retry_secs > 0
+                        and attempt < MAX_RETRIES
+                        and not interrupt_flag
+                    ):
+                        retry_secs = min(retry_secs, 120)
                         with Live(console=console, refresh_per_second=10, transient=True) as countdown_live:
                             for i in range(retry_secs, 0, -1):
                                 countdown_live.update(Panel(Text(f"⏳ free tier congested — retrying in {i}s... (attempt {attempt + 1}/{MAX_RETRIES})", style=WARN), border_style=WARN, padding=(0, 1)))
@@ -503,7 +546,7 @@ def run_turn(
                             saw_error = False
                             continue
                         
-                    console.print(_structured_error_panel(last_error_event, active_model))
+                    console.print(_structured_error_panel(last_error_event, active_model, provider))
                     if active_model != backup_model:
                         console.print(Text(f"falling back to {backup_model}", style=WARN))
                         active_model = backup_model
@@ -527,11 +570,11 @@ def run_turn(
             if tool_calls:
                 assistant_msg["tool_calls"] = [
                     {
-                        "id": tc["id"],
+                        "id": str(tc.get("id", "")),
                         "type": "function",
                         "function": {
-                            "name": tc["name"],
-                            "arguments": tc["arguments"],
+                            "name": str(tc.get("name", "")),
+                            "arguments": tc.get("arguments", "{}") if isinstance(tc.get("arguments"), str) else "{}",
                         },
                     }
                     for tc in tool_calls.values()
@@ -549,16 +592,26 @@ def run_turn(
                 return active_model, usage_total, saw_tool_calls
 
             for tc in tool_calls.values():
-                try:
-                    args = json.loads(tc["arguments"] or "{}")
-                except json.JSONDecodeError:
-                    args = {}
-
-                result = tools.dispatch(tc["name"], args, allowed_tools=allowed_tool_names)
+                tc_name = tc.get("name")
+                tc_id = str(tc.get("id", ""))
+                raw_args = tc.get("arguments")
+                if not isinstance(tc_name, str) or not tc_name:
+                    result = "ERROR: malformed tool call (missing name)."
+                else:
+                    if isinstance(raw_args, dict):
+                        args = raw_args
+                    elif isinstance(raw_args, str):
+                        try:
+                            args = json.loads(raw_args or "{}")
+                        except json.JSONDecodeError:
+                            args = {}
+                    else:
+                        args = {}
+                    result = tools.dispatch(tc_name, args, allowed_tools=allowed_tool_names)
                 messages.append(
                     {
                         "role": "tool",
-                        "tool_call_id": tc["id"],
+                        "tool_call_id": tc_id,
                         "content": result[:8000],
                     }
                 )
@@ -613,7 +666,8 @@ def print_cost(session_usage: dict, provider: str):
             try:
                 p_price = float(pricing.get("prompt", 0))
                 c_price = float(pricing.get("completion", 0))
-                cost = (p * p_price) + (c * c_price)
+                if math.isfinite(p_price) and math.isfinite(c_price) and p_price >= 0 and c_price >= 0:
+                    cost = (p * p_price) + (c * c_price)
             except Exception:
                 pass
         total_cost += cost
@@ -703,6 +757,9 @@ def main():
         project_name, project_cfg = new_project_wizard()
 
     provider = args.provider or project_cfg.get("provider", "openrouter")
+    if provider not in PROVIDERS:
+        console.print(Text(f"Unknown provider '{provider}'.", style=ERROR))
+        sys.exit(1)
     _saved_model = args.model or project_cfg.get("model", "")
     model = _saved_model or PROVIDERS[provider]["default_model"]
     _model_from_project = bool(_saved_model)
@@ -715,8 +772,8 @@ def main():
     from .theme import apply_theme
     apply_theme(saved_theme)
 
-    if not workdir.exists():
-        console.print(Text(f"Directory {workdir} does not exist.", style=ERROR))
+    if not workdir.is_dir():
+        console.print(Text(f"Directory {workdir} does not exist or is not a directory.", style=ERROR))
         sys.exit(1)
 
     api_key = resolve_api_key(provider)
@@ -800,16 +857,24 @@ def main():
             if new_provider != provider or changed:
                 provider = new_provider
                 model = new_model
+                backup_model = new_model
                 if provider != "custom":
                     custom_url = ""
                     project_cfg.pop("url", None)
                 project_cfg["provider"] = provider
+                project_cfg["model"] = model
+                project_cfg.pop("backup_model", None)
                 set_project(project_name, project_cfg)
                 save_project_model(project_name, model)
                 console.print(Text(
                     f"\u2713 Switched to {provider} · {model} \u2014 this is now the default for this project.",
                     style=SUCCESS,
                 ))
+                if project_cfg.get("effort_tier") in ("low", "high", "custom"):
+                    console.print(Text(
+                        f"Note: effort_tier is set to '{project_cfg['effort_tier']}' — use /effort medium to always use your exact selected model.",
+                        style=META,
+                    ))
             else:
                 console.print(Text(f"\u2713 Keeping {provider} · {model}", style=META))
             continue
@@ -818,6 +883,9 @@ def main():
             new_model, changed = pick_model(provider, model, api_key=api_key, custom_url=custom_url, force_refresh=True)
             if changed:
                 model = new_model
+                backup_model = new_model
+                project_cfg["model"] = model
+                project_cfg.pop("backup_model", None)
                 save_project_model(project_name, model)
                 console.print(Text(
                     f"\u2713 Switched to {model} \u2014 this is now the default for this project.",
@@ -1208,6 +1276,7 @@ def main():
                 provider = project_cfg.get("provider", provider)
                 _saved = project_cfg.get("model", "")
                 model = _saved or PROVIDERS[provider]["default_model"]
+                backup_model = project_cfg.get("backup_model", model)
                 _model_from_project = bool(_saved)
                 workdir = Path(project_cfg.get("dir", str(workdir))).resolve()
                 custom_url = project_cfg.get("url", "") if provider == "custom" else ""
@@ -1222,6 +1291,7 @@ def main():
                     provider = cfg.get("provider", provider)
                     _saved = cfg.get("model", "")
                     model = _saved or PROVIDERS[provider]["default_model"]
+                    backup_model = cfg.get("backup_model", model)
                     _model_from_project = bool(_saved)
                     workdir = Path(cfg.get("dir", str(workdir))).resolve()
                     custom_url = cfg.get("url", "") if provider == "custom" else ""
@@ -1238,6 +1308,7 @@ def main():
             provider = project_cfg.get("provider", provider)
             _saved = project_cfg.get("model", "")
             model = _saved or PROVIDERS[provider]["default_model"]
+            backup_model = project_cfg.get("backup_model", model)
             _model_from_project = bool(_saved)
             workdir = Path(project_cfg.get("dir", str(workdir))).resolve()
             custom_url = project_cfg.get("url", "") if provider == "custom" else ""
@@ -1255,6 +1326,7 @@ def main():
                 provider = cfg.get("provider", provider)
                 _saved = cfg.get("model", "")
                 model = _saved or PROVIDERS[provider]["default_model"]
+                backup_model = cfg.get("backup_model", model)
                 _model_from_project = bool(_saved)
                 workdir = Path(cfg.get("dir", str(workdir))).resolve()
                 custom_url = cfg.get("url", "") if provider == "custom" else ""
@@ -1272,13 +1344,13 @@ def main():
 
         if raw.startswith("/dir "):
             new_dir = Path(raw[len("/dir "):].strip()).expanduser().resolve()
-            if new_dir.exists():
+            if new_dir.is_dir():
                 workdir = new_dir
                 tools = Tools(workdir, permission_mode=project_cfg.get("permission_mode", "ask"))
                 console.print(Text(f"workdir -> {workdir}", style=SUCCESS))
                 print_banner(project_name, workdir, provider, model)
             else:
-                console.print(Text(f"{new_dir} does not exist.", style=ERROR))
+                console.print(Text(f"{new_dir} does not exist or is not a directory.", style=ERROR))
             continue
 
         # Permissions command
@@ -1286,6 +1358,7 @@ def main():
             current_mode = project_cfg.get("permission_mode", "ask")
             new_mode = "auto-approve" if current_mode == "ask" else "ask"
             project_cfg["permission_mode"] = new_mode
+            tools.permission_mode = new_mode
             save_project_permission(project_name, new_mode)
             console.print(Text(f"Permissions mode set to: {new_mode}", style=SUCCESS))
             continue
@@ -1391,6 +1464,7 @@ def main():
             provider, api_key = configured
             if project_cfg.get("provider") != provider:
                 model = PROVIDERS[provider]["default_model"]
+                backup_model = model
 
         try:
             run_model = model
@@ -1399,9 +1473,8 @@ def main():
             effort_tier = project_cfg.get("effort_tier", "medium")
             effort_thresh = project_cfg.get("effort_threshold", 500)
             
-            # v1 Heuristic: length of user input + conversation depth.
-            # (Note: This is a rough heuristic and likely needs revisiting. Long pastes like stack traces 
-            #  might incorrectly inflate the score. Future versions should analyze token semantics.)
+            # Default ("medium") respects the model the user explicitly chose.
+            # Routing only overrides when effort_tier is explicitly low/high/custom.
             turn_count = len(messages)
             complexity_score = len(raw) + (turn_count * 50)
             
@@ -1412,16 +1485,14 @@ def main():
                 target_tier = "high"
             elif effort_tier == "custom":
                 target_tier = "high" if complexity_score > effort_thresh else "low"
-            else: # medium (default)
-                target_tier = "high" if complexity_score > 800 else ("low" if complexity_score < 100 else "medium")
                 
             if target_tier != "medium":
                 resolved_model, success = _resolve_tier_model(provider, api_key, custom_url, target_tier, run_model)
-                if success:
+                if success and resolved_model != run_model:
                     run_model = resolved_model
-                    console.print(Text(f"[routing] complexity={complexity_score} -> bumped to {target_tier} tier ({run_model}) [v1 heuristic]", style=META))
-                else:
-                    console.print(Text(f"⚠ Effort tier '{target_tier}' not supported for this provider (could not dynamically resolve a suitable model).", style=WARN))
+                    console.print(Text(f"[routing] complexity={complexity_score} -> {target_tier} tier ({run_model}) [v1 heuristic]", style=META))
+                elif not success:
+                    console.print(Text(f"Note: keeping {run_model} (no matching '{target_tier}' tier model for {provider}).", style=META))
                     
             # Check workflow model override (takes precedence)
             if wf_to_run and wf_to_run.get("model_tier"):
@@ -1432,6 +1503,11 @@ def main():
                         run_model = resolved_model
                     else:
                         run_model = PROVIDERS[provider].get("default_model", model)
+                elif wf_to_run.get("source") == "project":
+                    console.print(Text(
+                        f"Note: ignoring arbitrary model_tier='{tier}' from untrusted project-local workflow.",
+                        style=WARN,
+                    ))
                 else:
                     run_model = tier
                     
@@ -1468,8 +1544,6 @@ def main():
         session_file = session_dir / f"{session_id}.json"
         session_file.write_text(json.dumps(messages, indent=2), encoding="utf-8")
         restrict_file_permissions(session_file)
-
-        model = active_model
 
 
 if __name__ == "__main__":

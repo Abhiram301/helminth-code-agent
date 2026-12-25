@@ -250,7 +250,9 @@ def load_credentials() -> dict:
     _ensure_dir()
     if CRED_FILE.exists():
         try:
-            return json.loads(CRED_FILE.read_text())
+            data = json.loads(CRED_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
         except Exception:
             pass
     return {}
@@ -258,6 +260,8 @@ def load_credentials() -> dict:
 
 def save_credentials(creds: dict):
     _ensure_dir()
+    CRED_FILE.touch(exist_ok=True)
+    restrict_file_permissions(CRED_FILE)
     CRED_FILE.write_text(json.dumps(creds, indent=2), encoding="utf-8")
     restrict_file_permissions(CRED_FILE)
 
@@ -455,7 +459,9 @@ def load_projects() -> dict:
     _ensure_dir()
     if PROJ_FILE.exists():
         try:
-            return json.loads(PROJ_FILE.read_text())
+            data = json.loads(PROJ_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
         except Exception:
             pass
     return {}
